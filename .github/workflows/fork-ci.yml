@@ -1,0 +1,163 @@
+name: Fork CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, preview test, and preview smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      mongodb:
+        image: mongo:8.0.20
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      NODE_ENV: production
+      HOST: 127.0.0.1
+      PORT: '3000'
+      MONGO_URI: mongodb://127.0.0.1:27017/LibreChat
+      DOMAIN_CLIENT: http://127.0.0.1:3000
+      DOMAIN_SERVER: http://127.0.0.1:3000
+      NO_INDEX: 'true'
+      ENABLE_INSIGHTS: 'false'
+      ALLOW_EMAIL_LOGIN: 'true'
+      ALLOW_REGISTRATION: 'false'
+      ALLOW_SOCIAL_LOGIN: 'false'
+      ALLOW_PASSWORD_RESET: 'false'
+      ALLOW_UNVERIFIED_EMAIL_LOGIN: 'false'
+      SESSION_EXPIRY: '1000 * 60 * 15'
+      REFRESH_TOKEN_EXPIRY: '(1000 * 60 * 60 * 24) * 7'
+      SCHEDULES_SINGLE_PROCESS: 'true'
+      PREVIEW_MODEL_PORT: '4010'
+      # CI-only values. They are never used by the deployed preview.
+      JWT_SECRET: '1111111111111111111111111111111111111111111111111111111111111111'
+      JWT_REFRESH_SECRET: '2222222222222222222222222222222222222222222222222222222222222222'
+      CREDS_KEY: '3333333333333333333333333333333333333333333333333333333333333333'
+      CREDS_IV: '44444444444444444444444444444444'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Use Node.js from .nvmrc
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Verify license and copyright notice
+        run: |
+          test -f LICENSE
+          grep -q 'MIT License' LICENSE
+          grep -q 'Copyright (c)' LICENSE
+          test -f preview/librechat.preview.yaml
+          test -f preview/mock-model-server.mjs
+          test -f preview/smoke-test.sh
+
+      - name: Install dependencies from lockfile
+        run: npm ci --no-audit --no-fund
+
+      - name: Build backend packages and web client
+        run: npm run frontend
+
+      - name: Run config loader unit tests
+        run: cd api && npx jest --ci --runTestsByPath server/services/Config/loadCustomConfig.spec.js
+
+      - name: Start preview model and LibreChat
+        run: |
+          cp preview/librechat.preview.yaml librechat.yaml
+          node preview/mock-model-server.mjs > /tmp/preview-model.log 2>&1 &
+          echo $! > /tmp/preview-model.pid
+          npm run backend > /tmp/librechat.log 2>&1 &
+          echo $! > /tmp/librechat.pid
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/readyz > /dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'LibreChat did not become ready.' >&2
+          tail -100 /tmp/librechat.log >&2
+          exit 1
+
+      - name: Seed test admin account
+        run: npm run create-user -- 'preview@example.test' 'Preview Admin' 'preview' 'CiPreviewPassword2026!' --email-verified=true
+
+      - name: Run preview smoke test
+        env:
+          PREVIEW_ADMIN_EMAIL: preview@example.test
+          PREVIEW_ADMIN_PASSWORD: CiPreviewPassword2026!
+        run: bash preview/smoke-test.sh
+
+      - name: Upload service logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: preview-service-logs
+          if-no-files-found: ignore
+          path: |
+            /tmp/librechat.log
+            /tmp/preview-model.log
+
+      - name: Stop preview services
+        if: always()
+        run: |
+          if [ -f /tmp/librechat.pid ]; then kill "$(cat /tmp/librechat.pid)" 2>/dev/null || true; fi
+          if [ -f /tmp/preview-model.pid ]; then kill "$(cat /tmp/preview-model.pid)" 2>/dev/null || true; fi
+
+  security:
+    name: Dependency audit and CodeQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Use Node.js from .nvmrc
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies from lockfile
+        run: npm ci --no-audit --no-fund
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Initialize CodeQL
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/init@v4
+        with:
+          languages: javascript-typescript
+          build-mode: none
+
+      - name: Run CodeQL analysis
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:javascript-typescript

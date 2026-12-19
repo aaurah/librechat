@@ -1,0 +1,41 @@
+# LibreChat preview configuration for this fork.
+# LibreChat is MIT licensed. See LICENSE and FORK.md in the repository root.
+# Install this file as librechat.yaml with: bash preview/setup-local.sh
+version: 1.3.19
+
+cache: true
+
+interface:
+  customWelcome: 'Welcome to the LibreChat preview. Pick Preview Echo to test chat without an API key.'
+  termsOfService:
+    externalUrl: 'https://librechat.ai/tos'
+    openNewTab: true
+    modalAcceptance: false
+    modalTitle: 'Terms of Service for LibreChat'
+
+endpoints:
+  # Allow the local demo model server started by preview/mock-model-server.mjs.
+  allowedAddresses:
+    - '127.0.0.1:4010'
+  custom:
+    - name: 'Preview Echo'
+      apiKey: 'preview-local-demo-key'
+      baseURL: 'http://127.0.0.1:4010/v1'
+      models:
+        default:
+          - 'preview-echo'
+        fetch: false
+      titleConvo: false
+      modelDisplayLabel: 'Preview Echo (local demo)'
+
+# Make the local echo model the initial selection. The standard OpenAI endpoint
+# stays available for users who add their own API key in Settings.
+modelSpecs:
+  list:
+    - name: 'preview-echo'
+      label: 'Preview Echo (local demo)'
+      description: 'Local echo model that verifies the chat path without an external API key.'
+      default: true
+      preset:
+        endpoint: 'Preview Echo'
+        model: 'preview-echo'
